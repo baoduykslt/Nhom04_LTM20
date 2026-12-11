@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Runtime & dữ liệu thử lớn (không đẩy lên Git / không nén khi nộp)
+*.log
+*.part
+logs/
+received_files/
+exports/*.csv

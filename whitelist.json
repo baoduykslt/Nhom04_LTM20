@@ -1,0 +1,6 @@
+{
+  "py_ver": ["python", "--version"],
+  "ping_server": ["python", "-c", "import socket; print('OK')"],
+  "whoami": ["whoami"],
+  "hostname": ["hostname"]
+}
