@@ -1,4 +1,3 @@
-
 # manager_ui.py
 # Nhom 04 - Lap trinh mang - HK1 2026-2027
 
@@ -15,7 +14,8 @@ from datetime import datetime
 
 def start_manager_ui(
     ui_queue: queue.Queue,
-    stop_event: threading.Event
+    stop_event: threading.Event,
+    bridge=None
 ):
     root = tk.Tk()
     root.title("LTM20 - Quan ly phong may (Nhom 04)")
@@ -498,13 +498,160 @@ def start_manager_ui(
         text="Chay lenh tu xa"
     )
 
-    ttk.Label(
-        tab_cmd,
-        text=(
-            "TODO (Hung): Danh sach ma lenh whitelist, "
-            "nut chay song song & bang ket qua."
+    # ---- Hung: chay lenh tu xa (RUN / RESULT) ----
+
+    ALL_ONLINE = "Tat ca may dang chay"
+
+    # Ma lenh lay tu whitelist.json (cung file Agent dung de kiem tra)
+    try:
+        from remote_cmd import load_whitelist
+        whitelist_codes = sorted(load_whitelist().keys())
+    except Exception:
+        whitelist_codes = []
+
+    # Nhom may: tat ca dang chay / theo hang trong config_room.json / tung may
+    group_targets: dict[str, list[str] | None] = {ALL_ONLINE: None}
+    for r in range(room_rows):
+        members = sorted(
+            n for n, pos in configured_machines.items()
+            if isinstance(pos, (list, tuple)) and pos and pos[0] == r
         )
-    ).pack(pady=20)
+        if members:
+            group_targets[f"Hang {r + 1} ({members[0]}-{members[-1]})"] = members
+    for n in sorted(configured_machines):
+        group_targets[f"May {n}"] = [n]
+
+    cmd_top = ttk.Frame(tab_cmd, padding=8)
+    cmd_top.pack(fill="x")
+
+    ttk.Label(cmd_top, text="Ma lenh:").grid(row=0, column=0, sticky="w", padx=4)
+    cmd_code_var = tk.StringVar(
+        value=whitelist_codes[0] if whitelist_codes else ""
+    )
+    # De 'normal' (cho go tay) de co the thu ma lenh la -> Agent tra ERR|6
+    cmd_code_box = ttk.Combobox(
+        cmd_top,
+        textvariable=cmd_code_var,
+        values=whitelist_codes,
+        width=18
+    )
+    cmd_code_box.grid(row=0, column=1, padx=4)
+
+    ttk.Label(cmd_top, text="Nhom may:").grid(row=0, column=2, sticky="w", padx=4)
+    cmd_group_var = tk.StringVar(value=ALL_ONLINE)
+    cmd_group_box = ttk.Combobox(
+        cmd_top,
+        textvariable=cmd_group_var,
+        values=list(group_targets.keys()),
+        state="readonly",
+        width=26
+    )
+    cmd_group_box.grid(row=0, column=3, padx=4)
+
+    ttk.Label(cmd_top, text="Timeout (giay):").grid(row=0, column=4, sticky="w", padx=4)
+    cmd_timeout_var = tk.StringVar(value="10")
+    ttk.Entry(cmd_top, textvariable=cmd_timeout_var, width=6).grid(row=0, column=5, padx=4)
+
+    run_button = ttk.Button(cmd_top, text="Chay lenh")
+    run_button.grid(row=0, column=6, padx=8)
+
+    cmd_status_var = tk.StringVar(value="San sang.")
+    ttk.Label(tab_cmd, textvariable=cmd_status_var).pack(anchor="w", padx=12)
+
+    cmd_tree_frame = ttk.Frame(tab_cmd)
+    cmd_tree_frame.pack(fill="both", expand=True, padx=8, pady=8)
+
+    cmd_tree = ttk.Treeview(
+        cmd_tree_frame,
+        columns=("may", "ma_thoat", "dau_ra"),
+        show="headings"
+    )
+    cmd_tree.heading("may", text="May")
+    cmd_tree.heading("ma_thoat", text="Ma thoat")
+    cmd_tree.heading("dau_ra", text="Dau ra / Loi (bam 2 lan de xem day du)")
+    cmd_tree.column("may", width=90, anchor="center", stretch=False)
+    cmd_tree.column("ma_thoat", width=110, anchor="center", stretch=False)
+    cmd_tree.column("dau_ra", width=650)
+    cmd_scroll = ttk.Scrollbar(cmd_tree_frame, orient="vertical", command=cmd_tree.yview)
+    cmd_tree.configure(yscrollcommand=cmd_scroll.set)
+    cmd_tree.pack(side="left", fill="both", expand=True)
+    cmd_scroll.pack(side="right", fill="y")
+
+    cmd_full_output: dict[str, str] = {}   # may -> dau ra day du (de xem chi tiet)
+
+    def set_cmd_row(may, exit_text, output):
+        cmd_full_output[may] = output
+        one_line = " | ".join(output.splitlines()) if output else ""
+        if len(one_line) > 300:
+            one_line = one_line[:300] + "..."
+        values = (may, exit_text, one_line)
+        if cmd_tree.exists(may):
+            cmd_tree.item(may, values=values)
+        else:
+            cmd_tree.insert("", "end", iid=may, values=values)
+
+    def show_cmd_detail(_event=None):
+        sel = cmd_tree.selection()
+        if not sel:
+            return
+        may = sel[0]
+        win = tk.Toplevel(root)
+        win.title(f"Ket qua {may}")
+        win.geometry("640x360")
+        txt = tk.Text(win, font=("Consolas", 10), wrap="word")
+        txt.pack(fill="both", expand=True)
+        txt.insert("1.0", cmd_full_output.get(may, ""))
+        txt.configure(state="disabled")
+
+    cmd_tree.bind("<Double-1>", show_cmd_detail)
+
+    def on_run_clicked():
+        if bridge is None:
+            messagebox.showerror("Loi", "Chua noi voi server (khong co bridge).")
+            return
+
+        ma_lenh = cmd_code_var.get().strip()
+        if not ma_lenh:
+            messagebox.showwarning("Thieu ma lenh", "Hay chon hoac nhap ma lenh.")
+            return
+
+        try:
+            timeout = float(cmd_timeout_var.get().strip())
+            if not (0 < timeout <= 120):
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning(
+                "Timeout khong hop le",
+                "Timeout phai la so trong khoang (0, 120] giay."
+            )
+            return
+
+        targets = group_targets.get(cmd_group_var.get())
+        if targets is None and not any(
+            d.get("status") == "online" for d in machine_data.values()
+        ):
+            messagebox.showinfo("Khong co may", "Hien khong co may nao dang chay.")
+            return
+
+        run_button.configure(state="disabled")
+        cmd_status_var.set(f"Dang chay '{ma_lenh}'...")
+        try:
+            fut = bridge.run_command(targets, ma_lenh, timeout)
+        except Exception as exc:
+            run_button.configure(state="normal")
+            cmd_status_var.set("San sang.")
+            messagebox.showerror("Loi", str(exc))
+            return
+
+        def on_done(f):
+            # Chay o luong asyncio: chi duoc dua su kien vao ui_queue
+            exc = f.exception()
+            if exc is not None:
+                ui_queue.put(("CMD_DONE", {"loi": str(exc)}))
+
+        fut.add_done_callback(on_done)
+
+    run_button.configure(command=on_run_clicked)
 
     # ==================================================
     # TAB 4: GUI TEP
@@ -675,6 +822,46 @@ def start_manager_ui(
                         f"[{payload.get('may')}] "
                         f"{payload.get('raw')}"
                     )
+
+                # --------------------------------------
+                # CHAY LENH TU XA (RUN / RESULT)
+                # --------------------------------------
+
+                elif ev_type == "CMD_START":
+
+                    cmd_tree.delete(*cmd_tree.get_children())
+                    cmd_full_output.clear()
+                    for name in payload.get("may", []):
+                        set_cmd_row(name, "...", "Dang cho ket qua")
+                    cmd_status_var.set(
+                        f"Dang chay '{payload.get('ma_lenh')}' "
+                        f"tren {payload.get('so_may', 0)} may..."
+                    )
+
+                elif ev_type == "CMD_RESULT":
+
+                    ma_thoat = payload.get("ma_thoat")
+                    trang_thai = payload.get("trang_thai", "")
+                    exit_text = (
+                        str(ma_thoat) if ma_thoat is not None
+                        else str(trang_thai)
+                    )
+                    set_cmd_row(
+                        payload.get("may", "?"),
+                        exit_text,
+                        payload.get("dau_ra", "")
+                    )
+
+                elif ev_type == "CMD_DONE":
+
+                    run_button.configure(state="normal")
+                    if payload.get("loi"):
+                        cmd_status_var.set(f"Loi: {payload['loi']}")
+                    else:
+                        cmd_status_var.set(
+                            f"Xong '{payload.get('ma_lenh')}' "
+                            f"tren {payload.get('so_may', 0)} may."
+                        )
 
         except queue.Empty:
             pass
