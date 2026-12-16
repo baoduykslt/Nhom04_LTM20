@@ -16,6 +16,7 @@ import threading
 import time
 
 from chat_logic import ChatRoomState, validate_name
+from file_transfer import build_file_message, read_small_file
 from protocol import (
     MAX_LINE,
     encode_cmd,
@@ -66,16 +67,49 @@ class ManagerCore:
         # TODO (Hưng - RUN/RESULT): Dùng dict này để lưu Future chờ kết quả theo ma_yc
         self.pending_runs: dict[str, asyncio.Future] = {}
 
+        # (Hậu - FILE) Mỗi writer một khóa để khung tệp không bị tin khác chen vào
+        self.send_locks: dict[asyncio.StreamWriter, asyncio.Lock] = {}
+
     def push_ui(self, event_type: str, payload: dict):
         """Đẩy sự kiện an toàn sang hàng đợi cho giao diện tkinter."""
         self.ui_queue.put((event_type, payload))
 
     async def send_safe(self, writer: asyncio.StreamWriter, raw: bytes):
         """Gửi dữ liệu an toàn qua StreamWriter."""
-        if writer.is_closing():
+        async with self.send_locks.setdefault(writer, asyncio.Lock()):
+            if writer.is_closing():
+                return
+            writer.write(raw)
+            await writer.drain()
+
+    async def send_file(self, targets: list[str], path: str, timeout: float = 30.0):
+        """(Hậu - FILE) Gửi một tệp nhỏ tới nhiều máy song song."""
+        def report(may: str, text: str):
+            self.push_ui("FILE_STATUS", {"may": may, "text": text})
+
+        try:
+            name, data = await asyncio.to_thread(read_small_file, path)
+            message = build_file_message(name, data)
+        except (OSError, ValueError) as exc:
+            for may in targets:
+                report(may, f"Lỗi: {exc}")
             return
-        writer.write(raw)
-        await writer.drain()
+
+        async def send_one(may: str):
+            entry = self.agents.get(may)
+            writer = entry.get("writer") if entry else None
+            if writer is None or writer.is_closing():
+                report(may, "Lỗi: máy không trực tuyến")
+                return
+            try:
+                async with asyncio.timeout(timeout):
+                    await self.send_safe(writer, message)
+                report(may, "Đã gửi, chờ FILE_ACK...")
+            except (TimeoutError, OSError) as exc:
+                writer.close()  # luồng có thể đang dở khung -> bắt agent kết nối lại
+                report(may, f"Lỗi gửi: {exc or 'quá thời gian'}")
+
+        await asyncio.gather(*(send_one(m) for m in targets))
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         peer = writer.get_extra_info("peername")
@@ -193,11 +227,18 @@ class ManagerCore:
             self.push_ui("FILE_ACK", {"may": agent_name, "raw": arg})
             return agent_name
 
+        if cmd == "ERR":
+            # Agent báo lỗi (ERR|6, ERR|7, ERR|8): chuyển lên UI, không trả lời lại
+            logging.warning("Tác tử %s báo lỗi: %s", agent_name, arg)
+            self.push_ui("AGENT_ERR", {"may": agent_name, "raw": arg})
+            return agent_name
+
         await self.send_safe(writer, encode_line("ERR|4|Lệnh không hợp lệ"))
         return agent_name
 
     async def cleanup_connection(self, peer: tuple, writer: asyncio.StreamWriter, agent_name: str | None):
         self.writers.pop(writer, None)
+        self.send_locks.pop(writer, None)
         if peer in self.chat_writers:
             self.chat_writers.pop(peer, None)
             for msg, target_peer in self.chat_state.do_quit(peer):
@@ -225,9 +266,12 @@ class ManagerCore:
                     logging.warning("Tác tử %s mất nhịp tim (>%.0fs)", name, HEARTBEAT_TIMEOUT)
 
 
-async def run_server_async(host: str, port: int, udp_port: int, ui_queue: queue.Queue, stop_event: threading.Event):
+async def run_server_async(host: str, port: int, udp_port: int, ui_queue: queue.Queue, stop_event: threading.Event,
+                           bridge: dict | None = None):
     core = ManagerCore(ui_queue=ui_queue)
     loop = asyncio.get_running_loop()
+    if bridge is not None:
+        bridge.update(loop=loop, core=core)  # cho giao diện gọi được vào server
 
     # Đọc tên phòng từ config_room.json (nếu có)
     room_name = "PhongMay_A101"
@@ -285,14 +329,15 @@ def main():
     # Chạy asyncio ở luồng phụ, tkinter ở luồng chính
     from manager_ui import start_manager_ui
 
+    bridge: dict = {}
     net_thread = threading.Thread(
-        target=lambda: asyncio.run(run_server_async(args.host, args.port, args.udp_port, ui_queue, stop_event)),
+        target=lambda: asyncio.run(run_server_async(args.host, args.port, args.udp_port, ui_queue, stop_event, bridge)),
         name="AsyncioServerThread",
         daemon=True,
     )
     net_thread.start()
     try:
-        start_manager_ui(ui_queue=ui_queue, stop_event=stop_event)
+        start_manager_ui(ui_queue=ui_queue, stop_event=stop_event, bridge=bridge)
     except KeyboardInterrupt:
         stop_event.set()
 

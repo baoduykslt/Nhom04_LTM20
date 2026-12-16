@@ -12,10 +12,13 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from datetime import datetime
 
+from file_tab import FileTab
+
 
 def start_manager_ui(
     ui_queue: queue.Queue,
-    stop_event: threading.Event
+    stop_event: threading.Event,
+    bridge: dict | None = None
 ):
     root = tk.Tk()
     root.title("LTM20 - Quan ly phong may (Nhom 04)")
@@ -517,13 +520,11 @@ def start_manager_ui(
         text="Gui tep"
     )
 
-    ttk.Label(
+    file_tab = FileTab(
         tab_file,
-        text=(
-            "TODO (Hau): Chon tep nho, gui khung !I, "
-            "kiem tra SHA-256 & tien do."
-        )
-    ).pack(pady=20)
+        bridge if bridge is not None else {},
+        lambda: [m for m, d in machine_data.items() if d.get("status") == "online"]
+    )
 
     # ==================================================
     # HAM GHI CHAT
@@ -675,6 +676,11 @@ def start_manager_ui(
                         f"[{payload.get('may')}] "
                         f"{payload.get('raw')}"
                     )
+
+                # (Hau) SU KIEN GUI TEP
+                elif ev_type in ("FILE_ACK", "FILE_STATUS", "AGENT_ERR"):
+
+                    file_tab.on_event(ev_type, payload)
 
         except queue.Empty:
             pass
