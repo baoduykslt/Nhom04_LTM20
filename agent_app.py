@@ -21,7 +21,8 @@ import sys
 import threading
 import time
 
-from protocol import MAX_DGRAM, encode_cmd, parse_cmd, parse_json_arg, split_lines
+from agent_file import handle_file
+from protocol import MAX_DGRAM, MAX_LINE, encode_cmd, parse_cmd, parse_json_arg, split_lines
 from remote_cmd import start_run_thread
 
 DEFAULT_TCP_PORT = 9004
@@ -85,7 +86,8 @@ def collect_status_info(start_ts: float) -> dict:
     }
 
 
-def handle_server_command(line: str, sock: socket.socket, send_lock: threading.Lock):
+def handle_server_command(line: str, sock: socket.socket, send_lock: threading.Lock,
+                          buf: bytearray):
     """Điều phối lệnh nhận từ máy quản lý sang module của từng thành viên."""
     cmd, arg = parse_cmd(line)
     if cmd in ("OK", "PONG"):
@@ -102,8 +104,7 @@ def handle_server_command(line: str, sock: socket.socket, send_lock: threading.L
         start_run_thread(arg, sock, send_lock)
         return
     if cmd == "FILE":
-        # TODO (Hậu): Đọc khung !I tiếp theo, kiểm tra SHA-256, lưu an toàn và gửi FILE_ACK
-        logging.info("[FILE] %s", arg)
+        handle_file(arg, sock, buf, send_lock)
         return
     logging.debug("Thông điệp chưa xử lý: %s", line)
 
@@ -150,16 +151,21 @@ def run_agent_loop(args):
             hb_thread = threading.Thread(target=heartbeat_worker, name="HeartbeatThread", daemon=True)
             hb_thread.start()
 
-            buf = b""
+            # (Hậu - FILE) Tách TỪNG dòng một: sau dòng FILE là dữ liệu nhị phân,
+            # nếu tách cả bộ đệm thì các byte b"\n" trong tệp sẽ bị hiểu là dòng lệnh.
+            buf = bytearray()
             while not stop_event.is_set():
                 chunk = sock.recv(4096)
                 if not chunk:
                     break
                 buf += chunk
-                lines, buf = split_lines(buf, strict=False)
-                for line in lines:
+                while (end := buf.find(b"\n")) >= 0:
+                    line = bytes(buf[:end]).decode("utf-8", errors="replace").rstrip("\r")
+                    del buf[:end + 1]
                     if line.strip():
-                        handle_server_command(line, sock, send_lock)
+                        handle_server_command(line, sock, send_lock, buf)
+                if len(buf) > MAX_LINE:
+                    raise ConnectionError("Dòng từ server vượt quá giới hạn")
 
             conn_closed.set()
         except (ConnectionRefusedError, ConnectionResetError, TimeoutError, OSError) as exc:
