@@ -15,6 +15,7 @@ import getpass
 import logging
 import os
 import platform
+import queue
 import shutil
 import socket
 import sys
@@ -22,12 +23,27 @@ import threading
 import time
 
 from agent_file import handle_file
-from protocol import MAX_DGRAM, MAX_LINE, encode_cmd, parse_cmd, parse_json_arg, split_lines
+from protocol import (
+    MAX_DGRAM,
+    MAX_LINE,
+    MAX_NAME,
+    encode_cmd,
+    parse_cmd,
+    parse_json_arg,
+    split_lines,
+    validate_text,
+)
 from remote_cmd import start_run_thread
 
 DEFAULT_TCP_PORT = 9004
 DEFAULT_UDP_PORT = 8004
 STATUS_INTERVAL = 5.0
+
+# (Vi) Trạng thái dùng chung giữa luồng mạng và cửa sổ tkinter của Tác tử
+STOP_EVENT = threading.Event()
+UI_EVENTS: queue.Queue = queue.Queue()      # luồng mạng -> giao diện (Queue + root.after)
+CONN = {"sock": None, "lock": None}         # kết nối hiện tại, dùng để gửi REPLY / QUIT
+HEADLESS = False
 
 
 def get_local_ip() -> str:
@@ -86,8 +102,149 @@ def collect_status_info(start_ts: float) -> dict:
     }
 
 
+def parse_notice(arg: str):
+    """(Vi) Phân tích NOTICE|{noi_dung, tu, loai}. Trả về dict hợp lệ hoặc None."""
+    try:
+        data = parse_json_arg(arg)
+    except Exception:
+        return None
+    text = data.get("noi_dung")
+    if not isinstance(text, str) or not text.strip():
+        return None
+    tu, loai = data.get("tu"), data.get("loai")
+    return {
+        "noi_dung": text,
+        "tu": tu[:MAX_NAME] if isinstance(tu, str) and tu else "Giảng viên",
+        "loai": loai if loai in ("notice", "chat") else "notice",
+    }
+
+
+def send_reply(noi_dung: str) -> str | None:
+    """(Vi) Gửi REPLY|{noi_dung} lên Manager. Trả về chuỗi lỗi, hoặc None nếu gửi được."""
+    noi_dung = (noi_dung or "").strip()
+    err = validate_text(noi_dung)
+    if err:
+        return err
+    sock, lock = CONN["sock"], CONN["lock"]
+    if sock is None or lock is None:
+        return "Chưa kết nối tới máy quản lý"
+    try:
+        with lock:
+            sock.sendall(encode_cmd("REPLY", {"noi_dung": noi_dung}))
+    except OSError as exc:
+        return f"Gửi thất bại: {exc}"
+    return None
+
+
+def close_connection():
+    """(Vi) Thoát gọn: gửi QUIT (nếu được) rồi đóng kết nối."""
+    sock, lock = CONN["sock"], CONN["lock"]
+    if sock is None:
+        return
+    try:
+        if lock:
+            with lock:
+                sock.sendall(b"QUIT\n")
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+    CONN["sock"] = None
+
+
+def run_agent_gui(agent_name: str):
+    """(Vi) Cửa sổ tkinter của Tác tử: hiện NOTICE, có ô nhập + nút Trả lời (REPLY).
+    Chạy ở luồng chính; luồng mạng đẩy sự kiện vào UI_EVENTS, giao diện lấy ra bằng root.after()."""
+    import tkinter as tk
+    from tkinter import messagebox, ttk
+
+    root = tk.Tk()
+    root.title(f"Tac tu {agent_name} - Nhom 04")
+    root.geometry("480x360")
+
+    ttk.Label(
+        root,
+        text=f"May {agent_name} - tin nhan tu giang vien",
+        font=("Arial", 11, "bold"),
+    ).pack(pady=(8, 2))
+
+    log = tk.Text(root, state="disabled", height=12, wrap="word", font=("Arial", 10))
+    log.tag_configure("in", foreground="#0b5394")
+    log.tag_configure("out", foreground="#38761d")
+    log.pack(fill="both", expand=True, padx=8, pady=4)
+
+    def add(text: str, tag: str):
+        log.configure(state="normal")
+        log.insert("end", f"[{time.strftime('%H:%M:%S')}] {text}\n", tag)
+        log.see("end")
+        log.configure(state="disabled")
+
+    def do_reply(entry: ttk.Entry) -> bool:
+        text = entry.get().strip()
+        err = send_reply(text)
+        if err:
+            messagebox.showwarning("Khong gui duoc", err)
+            return False
+        add(f"Ban: {text}", "out")
+        entry.delete(0, "end")
+        return True
+
+    bar = ttk.Frame(root)
+    bar.pack(fill="x", padx=8, pady=(0, 8))
+    entry = ttk.Entry(bar)
+    entry.pack(side="left", fill="x", expand=True)
+    entry.bind("<Return>", lambda _e: do_reply(entry))
+    ttk.Button(bar, text="Tra loi (REPLY)", command=lambda: do_reply(entry)).pack(side="left", padx=(6, 0))
+
+    def popup(notice: dict):
+        win = tk.Toplevel(root)
+        win.title("THONG BAO" if notice["loai"] == "notice" else "TIN NHAN")
+        win.geometry("420x220")
+        win.attributes("-topmost", True)
+        ttk.Label(win, text=f"Tu {notice['tu']}:", font=("Arial", 11, "bold")).pack(anchor="w", padx=12, pady=(12, 2))
+        ttk.Label(win, text=notice["noi_dung"], wraplength=390, font=("Arial", 12)).pack(anchor="w", padx=12, pady=4)
+        ent = ttk.Entry(win)
+        ent.pack(fill="x", padx=12, pady=(16, 4))
+        ent.focus_set()
+
+        def reply_and_close():
+            if do_reply(ent):
+                win.destroy()
+
+        ent.bind("<Return>", lambda _e: reply_and_close())
+        row = ttk.Frame(win)
+        row.pack(pady=6)
+        ttk.Button(row, text="Tra loi (REPLY)", command=reply_and_close).pack(side="left", padx=4)
+        ttk.Button(row, text="Da doc", command=win.destroy).pack(side="left", padx=4)
+        win.bell()
+
+    def poll():
+        try:
+            while True:
+                kind, data = UI_EVENTS.get_nowait()
+                if kind == "NOTICE":
+                    label = "Thong bao" if data["loai"] == "notice" else "Chat"
+                    add(f"{label} tu {data['tu']}: {data['noi_dung']}", "in")
+                    popup(data)
+        except queue.Empty:
+            pass
+        root.after(100, poll)
+
+    def on_close():
+        STOP_EVENT.set()
+        close_connection()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    root.after(100, poll)
+    root.mainloop()
+
+
 def handle_server_command(line: str, sock: socket.socket, send_lock: threading.Lock,
-                          buf: bytearray):
+                          buf: bytearray | None = None):
     """Điều phối lệnh nhận từ máy quản lý sang module của từng thành viên."""
     cmd, arg = parse_cmd(line)
     if cmd in ("OK", "PONG"):
@@ -96,8 +253,13 @@ def handle_server_command(line: str, sock: socket.socket, send_lock: threading.L
         logging.warning("Server báo lỗi: %s", line)
         return
     if cmd == "NOTICE":
-        # TODO (Vi): Hiện hộp thoại thông báo + nút REPLY gửi lại Server
-        logging.info("[NOTICE] %s", arg)
+        notice = parse_notice(arg)
+        if notice is None:
+            logging.warning("NOTICE sai định dạng: %s", arg)
+            return
+        logging.info("[NOTICE từ %s] %s", notice["tu"], notice["noi_dung"])
+        if not HEADLESS:
+            UI_EVENTS.put(("NOTICE", notice))
         return
     if cmd == "RUN":
         # Hưng: kiểm tra whitelist, chạy subprocess.run(shell=False) ở luồng riêng, gửi RESULT/ERR
@@ -112,7 +274,7 @@ def handle_server_command(line: str, sock: socket.socket, send_lock: threading.L
 def run_agent_loop(args):
     start_ts = time.monotonic()
     backoff = 1
-    stop_event = threading.Event()
+    stop_event = STOP_EVENT
 
     while not stop_event.is_set():
         host, port = args.host, args.port
@@ -132,6 +294,7 @@ def run_agent_loop(args):
             backoff = 1  # Reset backoff khi kết nối thành công
 
             send_lock = threading.Lock()
+            CONN["sock"], CONN["lock"] = sock, send_lock
             with send_lock:
                 sock.sendall(encode_cmd("HELLO", collect_hello_info(args.name)))
 
@@ -255,12 +418,20 @@ def main():
         format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s",
         datefmt="%H:%M:%S",
     )
+    global HEADLESS
+    HEADLESS = args.headless
     if args.selftest:
         sys.exit(run_selftest(args))
-
     try:
-        run_agent_loop(args)
+        if args.headless:
+            run_agent_loop(args)
+        else:
+            # Mạng chạy ở luồng phụ, tkinter ở luồng chính
+            threading.Thread(target=run_agent_loop, args=(args,), name="AgentNet", daemon=True).start()
+            run_agent_gui(args.name)
     except KeyboardInterrupt:
+        STOP_EVENT.set()
+        close_connection()
         logging.info("Dừng Agent %s.", args.name)
 
 
