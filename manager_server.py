@@ -61,6 +61,7 @@ class ManagerCore:
         # Quản lý các tác tử: may -> dict thông tin + writer + last_seen
         self.agents: dict[str, dict] = {}
         self.writers: dict[asyncio.StreamWriter, str] = {}
+        self.write_locks: dict[asyncio.StreamWriter, asyncio.Lock] = {}
         self.chat_writers: dict[tuple, asyncio.StreamWriter] = {}
 
         # TODO (Hưng - RUN/RESULT): Dùng dict này để lưu Future chờ kết quả theo ma_yc
@@ -71,11 +72,26 @@ class ManagerCore:
         self.ui_queue.put((event_type, payload))
 
     async def send_safe(self, writer: asyncio.StreamWriter, raw: bytes):
-        """Gửi dữ liệu an toàn qua StreamWriter."""
+        """Gửi dữ liệu an toàn qua StreamWriter có khóa tránh trộn byte."""
         if writer.is_closing():
             return
-        writer.write(raw)
-        await writer.drain()
+        lock = self.write_locks.setdefault(writer, asyncio.Lock())
+        async with lock:
+            if writer.is_closing():
+                return
+            writer.write(raw)
+            await writer.drain()
+
+    async def shutdown_all(self):
+        """Báo tắt và đóng gọn toàn bộ kết nối đang mở khi dừng server."""
+        all_writers = set(self.writers.keys()) | set(self.chat_writers.values())
+        for w in list(all_writers):
+            try:
+                if not w.is_closing():
+                    await self.send_safe(w, encode_line("SYS|Server đang tắt"))
+                    w.close()
+            except OSError:
+                pass
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         peer = writer.get_extra_info("peername")
@@ -86,6 +102,7 @@ class ManagerCore:
             return
 
         logging.info("Kết nối TCP mới từ %s", peer)
+        self.write_locks[writer] = asyncio.Lock()
         buf = b""
         agent_name: str | None = None
 
@@ -111,13 +128,17 @@ class ManagerCore:
     async def dispatch_line(self, line: str, peer: tuple, writer: asyncio.StreamWriter, agent_name: str | None):
         cmd, arg = parse_cmd(line)
 
+        if cmd == "PING":
+            await self.send_safe(writer, encode_line(f"PONG|{arg}"))
+            return agent_name
+
         # 1. Nhóm lệnh kế thừa phòng chat BT7
-        if cmd in ("LOGIN", "MSG", "WHO", "QUIT") or (cmd == "PING" and agent_name is None):
+        if cmd in ("LOGIN", "MSG", "WHO", "QUIT"):
             if cmd == "LOGIN":
                 self.chat_writers[peer] = writer
             replies = self.chat_state.handle_line(line, peer)
             for msg, target_peer in replies:
-                w = self.chat_writers.get(target_peer)
+                w = self.chat_writers.get(target_peer) or (writer if target_peer == peer else None)
                 if w:
                     await self.send_safe(w, encode_line(msg))
                 if msg.startswith("FROM|") or msg.startswith("SYS|"):
@@ -136,6 +157,13 @@ class ManagerCore:
             name, err = validate_name(raw_name)
             if err:
                 await self.send_safe(writer, encode_line(err))
+                return agent_name
+
+            dia_trong = info.get("dia_trong")
+            if dia_trong is not None and (
+                isinstance(dia_trong, bool) or not isinstance(dia_trong, (int, float)) or dia_trong < 0
+            ):
+                await self.send_safe(writer, encode_line("ERR|2|Dung lượng đĩa trong HELLO không hợp lệ"))
                 return agent_name
 
             # Tối ưu reconnect nhanh: nếu cùng máy kết nối lại trước 15s -> thay socket cũ
@@ -170,6 +198,19 @@ class ManagerCore:
             except Exception:
                 await self.send_safe(writer, encode_line("ERR|4|STATUS sai định dạng JSON"))
                 return agent_name
+
+            uptime = st.get("uptime")
+            if uptime is not None and (isinstance(uptime, bool) or not isinstance(uptime, int) or uptime < 0):
+                await self.send_safe(writer, encode_line("ERR|2|uptime trong STATUS không hợp lệ"))
+                return agent_name
+
+            dia_trong = st.get("dia_trong")
+            if dia_trong is not None and (
+                isinstance(dia_trong, bool) or not isinstance(dia_trong, (int, float)) or dia_trong < 0
+            ):
+                await self.send_safe(writer, encode_line("ERR|2|dia_trong trong STATUS không hợp lệ"))
+                return agent_name
+
             entry = self.agents.get(agent_name)
             if entry:
                 entry["last_seen"] = time.monotonic()
@@ -198,6 +239,7 @@ class ManagerCore:
 
     async def cleanup_connection(self, peer: tuple, writer: asyncio.StreamWriter, agent_name: str | None):
         self.writers.pop(writer, None)
+        self.write_locks.pop(writer, None)
         if peer in self.chat_writers:
             self.chat_writers.pop(peer, None)
             for msg, target_peer in self.chat_state.do_quit(peer):
@@ -251,6 +293,7 @@ async def run_server_async(host: str, port: int, udp_port: int, ui_queue: queue.
             await asyncio.sleep(0.3)
     finally:
         reaper_task.cancel()
+        await core.shutdown_all()
         udp_transport.close()
         tcp_server.close()
         await tcp_server.wait_closed()
