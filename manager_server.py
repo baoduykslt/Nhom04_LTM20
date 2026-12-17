@@ -14,20 +14,55 @@ import os
 import queue
 import threading
 import time
+from datetime import datetime
 
 from chat_logic import ChatRoomState, validate_name
 from protocol import (
     MAX_LINE,
+    MAX_NAME,
     encode_cmd,
     encode_line,
     parse_cmd,
     parse_json_arg,
     split_lines,
+    validate_text,
 )
 
 DEFAULT_TCP_PORT = 9004
 DEFAULT_UDP_PORT = 8004
 HEARTBEAT_TIMEOUT = 15.0  # Quá 15s không có STATUS -> mất liên lạc (màu xám)
+DEFAULT_SENDER = "Giảng viên"
+TARGET_ALL = "all"
+
+
+def build_notice_payload(noi_dung, tu: str = DEFAULT_SENDER, loai: str = "notice"):
+    """(Vi) Kiểm tra và dựng payload NOTICE. Trả về (payload, lỗi)."""
+    if not isinstance(noi_dung, str):
+        return None, "Nội dung phải là chuỗi"
+    noi_dung = noi_dung.strip()
+    err = validate_text(noi_dung)
+    if err:
+        return None, err
+    tu = (tu or DEFAULT_SENDER).strip()[:MAX_NAME] or DEFAULT_SENDER
+    if loai not in ("notice", "chat"):
+        loai = "notice"
+    return {"noi_dung": noi_dung, "tu": tu, "loai": loai}, None
+
+
+def parse_reply(arg: str):
+    """(Vi) Phân tích REPLY|{noi_dung}. Trả về (nội dung, lỗi)."""
+    try:
+        data = parse_json_arg(arg)
+    except Exception:
+        return None, "REPLY sai định dạng JSON"
+    text = data.get("noi_dung")
+    if not isinstance(text, str):
+        return None, "REPLY thiếu trường noi_dung"
+    text = text.strip()
+    err = validate_text(text)
+    if err:
+        return None, err
+    return text, None
 
 
 class UdpDiscoveryProtocol(asyncio.DatagramProtocol):
@@ -76,6 +111,67 @@ class ManagerCore:
             return
         writer.write(raw)
         await writer.drain()
+
+    def online_agents(self) -> list[str]:
+        """(Vi) Danh sách tên máy đang online và còn kết nối."""
+        out = []
+        for name, entry in self.agents.items():
+            w = entry.get("writer")
+            if entry.get("status") == "online" and w is not None and not w.is_closing():
+                out.append(name)
+        return sorted(out)
+
+    async def send_notice(self, targets, noi_dung: str, tu: str = DEFAULT_SENDER, loai: str = "notice") -> dict:
+        """
+        (Vi) Gửi NOTICE|{noi_dung, tu, loai} tới một máy ("M01"), nhóm máy (["M01","M02"])
+        hoặc toàn bộ máy đang online ("all"/None). Máy offline bị bỏ qua và được báo lại.
+        """
+        payload, err = build_notice_payload(noi_dung, tu, loai)
+        if err:
+            return {"ok": False, "error": err, "sent": [], "skipped": [], "failed": []}
+
+        if targets is None or targets == TARGET_ALL:
+            targets = [TARGET_ALL]
+        elif isinstance(targets, str):
+            targets = [targets]
+        online = self.online_agents()
+        if TARGET_ALL in targets:
+            names, skipped = online, []
+        else:
+            names = [t for t in dict.fromkeys(targets) if t in online]
+            skipped = [t for t in dict.fromkeys(targets) if t not in online]
+
+        raw = encode_cmd("NOTICE", payload)
+        results = await asyncio.gather(
+            *(self.send_safe(self.agents[n]["writer"], raw) for n in names),
+            return_exceptions=True,
+        )
+        sent, failed = [], []
+        for n, r in zip(names, results):
+            (failed if isinstance(r, Exception) else sent).append(n)
+
+        info = {
+            "ok": bool(sent),
+            "error": None if sent else "Không có máy đang chạy nào để nhận",
+            "sent": sent, "skipped": skipped, "failed": failed,
+            "noi_dung": payload["noi_dung"], "tu": payload["tu"], "loai": payload["loai"],
+            "time": datetime.now().strftime("%H:%M:%S"),
+        }
+        self.push_ui("NOTICE_SENT", info)
+        logging.info("NOTICE(%s): gửi %d máy, bỏ qua %d, lỗi %d", payload["loai"], len(sent), len(skipped), len(failed))
+        return info
+
+    async def handle_reply(self, agent_name: str, arg: str, writer: asyncio.StreamWriter):
+        """(Vi) Nhận REPLY từ tác tử: gắn tên máy gửi rồi đẩy vào khung chat của Manager."""
+        text, err = parse_reply(arg)
+        if err:
+            await self.send_safe(writer, encode_line(f"ERR|4|{err}"))
+            return
+        self.push_ui("AGENT_REPLY", {
+            "may": agent_name, "raw": arg, "noi_dung": text,
+            "time": datetime.now().strftime("%H:%M:%S"),
+        })
+        logging.info("REPLY từ %s: %s", agent_name, text)
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         peer = writer.get_extra_info("peername")
@@ -179,8 +275,7 @@ class ManagerCore:
             return agent_name
 
         if cmd == "REPLY":
-            # TODO (Vi - NOTICE/REPLY): Chuyển tiếp REPLY lên UI chat 2 chiều
-            self.push_ui("AGENT_REPLY", {"may": agent_name, "raw": arg})
+            await self.handle_reply(agent_name, arg, writer)
             return agent_name
 
         if cmd == "RESULT":
@@ -225,9 +320,12 @@ class ManagerCore:
                     logging.warning("Tác tử %s mất nhịp tim (>%.0fs)", name, HEARTBEAT_TIMEOUT)
 
 
-async def run_server_async(host: str, port: int, udp_port: int, ui_queue: queue.Queue, stop_event: threading.Event):
+async def run_server_async(host: str, port: int, udp_port: int, ui_queue: queue.Queue, stop_event: threading.Event,
+                           bridge: dict | None = None):
     core = ManagerCore(ui_queue=ui_queue)
     loop = asyncio.get_running_loop()
+    if bridge is not None:  # cho giao diện (luồng tkinter) gọi send_notice() sang vòng lặp asyncio
+        bridge["core"], bridge["loop"] = core, loop
 
     # Đọc tên phòng từ config_room.json (nếu có)
     room_name = "PhongMay_A101"
@@ -285,14 +383,23 @@ def main():
     # Chạy asyncio ở luồng phụ, tkinter ở luồng chính
     from manager_ui import start_manager_ui
 
+    bridge: dict = {}
+
+    def send_cb(targets, noi_dung, loai="notice"):
+        """Giao diện gọi hàm này để gửi NOTICE/chat; trả None nếu server chưa sẵn sàng."""
+        core, loop = bridge.get("core"), bridge.get("loop")
+        if core is None or loop is None:
+            return None
+        return asyncio.run_coroutine_threadsafe(core.send_notice(targets, noi_dung, loai=loai), loop)
+
     net_thread = threading.Thread(
-        target=lambda: asyncio.run(run_server_async(args.host, args.port, args.udp_port, ui_queue, stop_event)),
+        target=lambda: asyncio.run(run_server_async(args.host, args.port, args.udp_port, ui_queue, stop_event, bridge)),
         name="AsyncioServerThread",
         daemon=True,
     )
     net_thread.start()
     try:
-        start_manager_ui(ui_queue=ui_queue, stop_event=stop_event)
+        start_manager_ui(ui_queue=ui_queue, stop_event=stop_event, send_cb=send_cb)
     except KeyboardInterrupt:
         stop_event.set()
 

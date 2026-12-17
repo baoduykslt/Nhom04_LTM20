@@ -12,10 +12,13 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from datetime import datetime
 
+from protocol import validate_text
+
 
 def start_manager_ui(
     ui_queue: queue.Queue,
-    stop_event: threading.Event
+    stop_event: threading.Event,
+    send_cb=None
 ):
     root = tk.Tk()
     root.title("LTM20 - Quan ly phong may (Nhom 04)")
@@ -473,19 +476,182 @@ def start_manager_ui(
         text="Thong bao & Chat"
     )
 
-    chat_log = tk.Text(
+    # ---- Cot trai: chon may nhan ----
+    target_frame = ttk.LabelFrame(
         tab_chat,
-        state="disabled",
-        height=20,
-        font=("Arial", 10)
+        text="May nhan",
+        padding=6
     )
-
-    chat_log.pack(
-        fill="both",
-        expand=True,
+    target_frame.pack(
+        side="left",
+        fill="y",
         padx=8,
         pady=8
     )
+
+    send_all_var = tk.BooleanVar(value=True)
+    target_names: list[str] = []
+
+    target_list = tk.Listbox(
+        target_frame,
+        selectmode=tk.EXTENDED,
+        exportselection=False,
+        width=20,
+        height=18,
+        state="disabled"
+    )
+
+    def toggle_all_targets():
+        target_list.configure(
+            state="disabled" if send_all_var.get() else "normal"
+        )
+
+    ttk.Checkbutton(
+        target_frame,
+        text="Tat ca may dang chay",
+        variable=send_all_var,
+        command=toggle_all_targets
+    ).pack(anchor="w")
+
+    target_list.pack(
+        fill="y",
+        expand=True,
+        pady=(6, 0)
+    )
+
+    def refresh_target_list():
+
+        keep = {
+            target_names[i]
+            for i in target_list.curselection()
+            if i < len(target_names)
+        }
+
+        names = sorted(
+            set(configured_machines) | set(machine_data)
+        )
+
+        target_names[:] = names
+
+        target_list.configure(state="normal")
+        target_list.delete(0, tk.END)
+
+        for i, name in enumerate(names):
+
+            online = machine_data.get(name, {}).get("status") == "online"
+
+            target_list.insert(
+                tk.END,
+                f"{name} ({'online' if online else 'offline'})"
+            )
+
+            target_list.itemconfigure(
+                i,
+                background="#90EE90" if online else "#D3D3D3"
+            )
+
+            if name in keep:
+                target_list.selection_set(i)
+
+        toggle_all_targets()
+
+    # ---- Cot phai: lich su + o nhap ----
+    chat_right = ttk.Frame(tab_chat)
+    chat_right.pack(
+        side="left",
+        fill="both",
+        expand=True,
+        padx=(0, 8),
+        pady=8
+    )
+
+    chat_log = tk.Text(
+        chat_right,
+        state="disabled",
+        height=20,
+        wrap="word",
+        font=("Arial", 10)
+    )
+
+    chat_log.tag_configure("notice", foreground="#0b5394")
+    chat_log.tag_configure("chat", foreground="#7f6000")
+    chat_log.tag_configure(
+        "reply",
+        foreground="#38761d",
+        font=("Arial", 10, "bold")
+    )
+    chat_log.tag_configure("sys", foreground="#777777")
+
+    chat_log.pack(
+        fill="both",
+        expand=True
+    )
+
+    chat_bar = ttk.Frame(chat_right)
+    chat_bar.pack(
+        fill="x",
+        pady=(8, 0)
+    )
+
+    chat_entry = ttk.Entry(chat_bar)
+    chat_entry.pack(
+        side="left",
+        fill="x",
+        expand=True
+    )
+
+    def send_from_entry(loai: str):
+
+        text = chat_entry.get().strip()
+
+        err = validate_text(text)
+
+        if err:
+            messagebox.showwarning("Noi dung khong hop le", err)
+            return
+
+        if send_all_var.get():
+            targets = "all"
+        else:
+            targets = [
+                target_names[i]
+                for i in target_list.curselection()
+            ]
+
+        if not targets:
+            messagebox.showwarning(
+                "Chua chon may",
+                "Hay chon it nhat mot may hoac tich 'Tat ca may dang chay'."
+            )
+            return
+
+        if send_cb is None or send_cb(targets, text, loai) is None:
+            messagebox.showerror(
+                "Loi",
+                "Server chua san sang de gui."
+            )
+            return
+
+        chat_entry.delete(0, "end")
+
+    chat_entry.bind(
+        "<Return>",
+        lambda _e: send_from_entry("chat")
+    )
+
+    ttk.Button(
+        chat_bar,
+        text="Gui thong bao (NOTICE)",
+        command=lambda: send_from_entry("notice")
+    ).pack(side="left", padx=(6, 0))
+
+    ttk.Button(
+        chat_bar,
+        text="Gui chat",
+        command=lambda: send_from_entry("chat")
+    ).pack(side="left", padx=(6, 0))
+
+    refresh_target_list()
 
     # ==================================================
     # TAB 3: CHAY LENH
@@ -529,7 +695,7 @@ def start_manager_ui(
     # HAM GHI CHAT
     # ==================================================
 
-    def append_log(msg: str):
+    def append_log(msg: str, tag: str = "sys"):
 
         chat_log.configure(
             state="normal"
@@ -537,7 +703,8 @@ def start_manager_ui(
 
         chat_log.insert(
             "end",
-            msg + "\n"
+            msg + "\n",
+            tag
         )
 
         chat_log.see("end")
@@ -655,6 +822,9 @@ def start_manager_ui(
                     # Cap nhat thong ke
                     update_statistics()
 
+                    # Cap nhat danh sach may nhan thong bao
+                    refresh_target_list()
+
                 # --------------------------------------
                 # SU KIEN CHAT
                 # --------------------------------------
@@ -672,9 +842,42 @@ def start_manager_ui(
                 elif ev_type == "AGENT_REPLY":
 
                     append_log(
-                        f"[{payload.get('may')}] "
-                        f"{payload.get('raw')}"
+                        f"[{payload.get('time', '')}] "
+                        f"{payload.get('may')} tra loi: "
+                        f"{payload.get('noi_dung') or payload.get('raw')}",
+                        "reply"
                     )
+
+                # --------------------------------------
+                # DA GUI THONG BAO / CHAT
+                # --------------------------------------
+
+                elif ev_type == "NOTICE_SENT":
+
+                    is_notice = payload.get("loai") == "notice"
+
+                    dest = ", ".join(payload.get("sent", [])) or "(khong may nao)"
+
+                    append_log(
+                        f"[{payload.get('time', '')}] "
+                        f"{'THONG BAO' if is_notice else 'CHAT'} -> {dest}: "
+                        f"{payload.get('noi_dung', '')}",
+                        "notice" if is_notice else "chat"
+                    )
+
+                    if payload.get("skipped"):
+                        append_log(
+                            "    Bo qua (khong online): "
+                            + ", ".join(payload["skipped"]),
+                            "sys"
+                        )
+
+                    if payload.get("failed"):
+                        append_log(
+                            "    Gui loi: "
+                            + ", ".join(payload["failed"]),
+                            "sys"
+                        )
 
         except queue.Empty:
             pass
