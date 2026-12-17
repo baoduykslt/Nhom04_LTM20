@@ -28,13 +28,28 @@ DEFAULT_UDP_PORT = 8004
 STATUS_INTERVAL = 5.0
 
 
-def discover_server(udp_port: int, timeout: float = 2.0) -> tuple[str, int] | None:
+def get_local_ip() -> str:
+    """Lấy IP LAN thực của máy bằng socket UDP không gửi gói tin; fallback về 127.0.0.1."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except OSError:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except OSError:
+            return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def discover_server(udp_port: int, broadcast_addr: str = "255.255.255.255", timeout: float = 2.0) -> tuple[str, int] | None:
     """Tìm máy quản lý trong LAN bằng UDP broadcast DISCOVER -> HERE."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     sock.settimeout(timeout)
     try:
-        sock.sendto(b"DISCOVER|04", ("255.255.255.255", udp_port))
+        sock.sendto(b"DISCOVER|04", (broadcast_addr, udp_port))
         data, addr = sock.recvfrom(MAX_DGRAM)
         text = data.decode("utf-8", errors="replace").strip()
         parts = text.split("|")
@@ -53,7 +68,7 @@ def collect_hello_info(agent_name: str) -> dict:
     return {
         "may": agent_name,
         "user": getpass.getuser(),
-        "ip": socket.gethostbyname(socket.gethostname()),
+        "ip": get_local_ip(),
         "os": f"{platform.system()} {platform.release()}",
         "python": platform.python_version(),
         "dia_trong": round(disk.free / (1024 ** 3), 2),
@@ -100,7 +115,7 @@ def run_agent_loop(args):
     while not stop_event.is_set():
         host, port = args.host, args.port
         if args.find:
-            found = discover_server(args.udp_port)
+            found = discover_server(args.udp_port, broadcast_addr=args.broadcast)
             if found:
                 host, port = found
                 logging.info("Tìm thấy server qua UDP tại %s:%d", host, port)
@@ -163,14 +178,69 @@ def run_agent_loop(args):
             backoff = min(backoff * 2, 30)
 
 
+def run_selftest(args) -> int:
+    """Tự kiểm tra kết nối mạng không cần màn hình (--selftest)."""
+    host, port = args.host, args.port
+    if args.find:
+        found = discover_server(args.udp_port, broadcast_addr=args.broadcast)
+        if not found:
+            logging.error("[SELFTEST] Không tìm thấy server qua UDP broadcast.")
+            return 1
+        host, port = found
+
+    sock = None
+    try:
+        sock = socket.create_connection((host, port), timeout=5.0)
+        sock.settimeout(5.0)
+        buf = b""
+
+        def read_next_line() -> str:
+            nonlocal buf
+            while True:
+                lines, buf = split_lines(buf, strict=False)
+                if lines:
+                    return lines[0]
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise EOFError("Server đóng kết nối sớm")
+                buf += chunk
+
+        sock.sendall(encode_cmd("HELLO", collect_hello_info(args.name)))
+        resp1 = read_next_line()
+        if not resp1.startswith("OK|"):
+            logging.error("[SELFTEST] HELLO thất bại: %s", resp1)
+            return 1
+
+        sock.sendall(encode_cmd("STATUS", collect_status_info(time.monotonic())))
+        sock.sendall(b"PING|selftest\n")
+        resp2 = read_next_line()
+        if resp2 != "PONG|selftest":
+            logging.error("[SELFTEST] PING/PONG thất bại: %s", resp2)
+            return 1
+
+        logging.info("[SELFTEST] Đạt: HELLO + STATUS + PING/PONG tại %s:%d", host, port)
+        return 0
+    except (ConnectionRefusedError, ConnectionResetError, TimeoutError, EOFError, OSError) as exc:
+        logging.error("[SELFTEST] Lỗi kết nối: %s", exc)
+        return 1
+    finally:
+        if sock:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 def main():
     parser = argparse.ArgumentParser(description="LTM20 Agent - Nhóm 04")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=DEFAULT_TCP_PORT)
     parser.add_argument("--udp-port", type=int, default=DEFAULT_UDP_PORT)
+    parser.add_argument("--broadcast", default="255.255.255.255", help="Địa chỉ broadcast UDP")
     parser.add_argument("--name", default="M01", help="Mã máy (vd: M01, M02...)")
     parser.add_argument("--find", action="store_true", help="Tìm server bằng UDP broadcast")
     parser.add_argument("--headless", action="store_true", help="Chạy nền không bật GUI")
+    parser.add_argument("--selftest", action="store_true", help="Chạy tự kiểm tra mạng rồi thoát")
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -178,6 +248,9 @@ def main():
         format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s",
         datefmt="%H:%M:%S",
     )
+    if args.selftest:
+        sys.exit(run_selftest(args))
+
     try:
         run_agent_loop(args)
     except KeyboardInterrupt:
