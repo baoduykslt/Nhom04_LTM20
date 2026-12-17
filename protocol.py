@@ -14,7 +14,7 @@ MAX_DGRAM = 1200           # 1200 byte - trần một datagram UDP
 MAX_CONTENT = 1000         # 1000 byte - trần nội dung một tin chat
 MAX_NAME = 20              # 20 ký tự - trần độ dài tên máy / tài khoản
 MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB - trần tệp nhỏ gửi qua LTM20
-
+MAX_RESULT_OUTPUT = 4096           # 4 KB - trần đầu ra lệnh RUN (Thành viên 3) 
 
 def split_lines(buf: bytes, strict: bool = False):
     """

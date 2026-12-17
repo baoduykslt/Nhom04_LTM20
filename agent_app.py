@@ -22,6 +22,7 @@ import threading
 import time
 
 from protocol import MAX_DGRAM, encode_cmd, parse_cmd, parse_json_arg, split_lines
+from remote_cmd import start_run_thread
 
 DEFAULT_TCP_PORT = 9004
 DEFAULT_UDP_PORT = 8004
@@ -97,8 +98,8 @@ def handle_server_command(line: str, sock: socket.socket, send_lock: threading.L
         logging.info("[NOTICE] %s", arg)
         return
     if cmd == "RUN":
-        # TODO (Hưng): Kiểm tra whitelist.json, chạy subprocess.run(shell=False), gửi RESULT
-        logging.info("[RUN] %s", arg)
+        # Hưng: kiểm tra whitelist, chạy subprocess.run(shell=False) ở luồng riêng, gửi RESULT/ERR
+        start_run_thread(arg, sock, send_lock)
         return
     if cmd == "FILE":
         # TODO (Hậu): Đọc khung !I tiếp theo, kiểm tra SHA-256, lưu an toàn và gửi FILE_ACK

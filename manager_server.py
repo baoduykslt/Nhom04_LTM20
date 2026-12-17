@@ -12,8 +12,10 @@ import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
+import uuid
 
 from chat_logic import ChatRoomState, validate_name
 from protocol import (
@@ -28,6 +30,12 @@ from protocol import (
 DEFAULT_TCP_PORT = 9004
 DEFAULT_UDP_PORT = 8004
 HEARTBEAT_TIMEOUT = 15.0  # Quá 15s không có STATUS -> mất liên lạc (màu xám)
+
+# --- RUN / RESULT (Hưng) ---
+RUN_DEFAULT_TIMEOUT = 10.0   # giây, timeout mặc định của một lệnh từ xa
+RUN_MAX_TIMEOUT = 120.0      # giây, trần timeout (khớp remote_cmd.MAX_TIMEOUT)
+RUN_GRACE = 3.0              # giây chờ thêm ở Server để ERR|7 của Agent kịp về trước
+_ERR_YC_RE = re.compile(r"\(ma_yc=([^)\s]+)\)\s*$")
 
 
 class UdpDiscoveryProtocol(asyncio.DatagramProtocol):
@@ -64,8 +72,10 @@ class ManagerCore:
         self.write_locks: dict[asyncio.StreamWriter, asyncio.Lock] = {}
         self.chat_writers: dict[tuple, asyncio.StreamWriter] = {}
 
-        # TODO (Hưng - RUN/RESULT): Dùng dict này để lưu Future chờ kết quả theo ma_yc
+        # RUN/RESULT (Hưng): ma_yc -> Future chờ kết quả; ma_yc -> tên máy được giao việc
         self.pending_runs: dict[str, asyncio.Future] = {}
+        self.pending_owner: dict[str, str] = {}
+        self.run_grace = RUN_GRACE
 
     def push_ui(self, event_type: str, payload: dict):
         """Đẩy sự kiện an toàn sang hàng đợi cho giao diện tkinter."""
@@ -225,8 +235,13 @@ class ManagerCore:
             return agent_name
 
         if cmd == "RESULT":
-            # TODO (Hưng - RUN/RESULT): Hoàn tất Future tương ứng trong self.pending_runs
-            self.push_ui("CMD_RESULT", {"may": agent_name, "raw": arg})
+            self.handle_run_result(agent_name, arg)
+            return agent_name
+
+        if cmd == "ERR":
+            # Agent báo lỗi cho một yêu cầu RUN (ERR|6 / ERR|7 ...). Tuyệt đối không
+            # trả lời lại ERR để tránh vòng lặp ERR qua lại giữa hai bên.
+            self.handle_agent_error(agent_name, arg)
             return agent_name
 
         if cmd == "FILE_ACK":
@@ -248,12 +263,149 @@ class ManagerCore:
                     await self.send_safe(w, encode_line(msg))
         if agent_name and agent_name in self.agents:
             if self.agents[agent_name].get("writer") is writer:
+                self.fail_pending_runs(agent_name, "Máy ngắt kết nối khi đang chạy lệnh")
                 self.agents[agent_name]["status"] = "offline"
                 self.agents[agent_name]["writer"] = None
                 self.push_ui("AGENT_UPDATE", {"may": agent_name, "status": "offline"})
                 logging.info("Tác tử %s đã ngắt kết nối", agent_name)
         if not writer.is_closing():
             writer.close()
+
+    # ------------------------------------------------------------------
+    # RUN / RESULT - chạy lệnh từ xa song song (Hưng)
+    # ------------------------------------------------------------------
+
+    def _resolve_run(self, ma_yc: str, result: dict) -> bool:
+        """Hoàn tất Future của ma_yc nếu còn chờ. Trả về True nếu có Future được hoàn tất."""
+        fut = self.pending_runs.get(ma_yc)
+        if fut is None or fut.done():
+            return False
+        fut.set_result(result)
+        return True
+
+    def handle_run_result(self, agent_name: str, arg: str) -> None:
+        """Nhận RESULT|{ma_yc, ma_thoat, dau_ra} từ Agent và đánh thức Future tương ứng."""
+        try:
+            data = parse_json_arg(arg)
+        except Exception:
+            logging.warning("RESULT sai JSON từ %s", agent_name)
+            return
+        ma_yc = data.get("ma_yc")
+        if not isinstance(ma_yc, str) or ma_yc not in self.pending_runs:
+            logging.warning("RESULT không khớp yêu cầu nào từ %s (ma_yc=%r)", agent_name, ma_yc)
+            return
+        if self.pending_owner.get(ma_yc) != agent_name:
+            # Máy khác không được trả lời thay cho máy được giao việc
+            logging.warning("%s gửi RESULT cho yêu cầu của máy khác (ma_yc=%s)", agent_name, ma_yc)
+            return
+        ma_thoat = data.get("ma_thoat")
+        dau_ra = data.get("dau_ra", "")
+        self._resolve_run(ma_yc, {
+            "may": agent_name,
+            "ma_yc": ma_yc,
+            "trang_thai": "OK" if ma_thoat == 0 else "EXIT",
+            "ma_thoat": ma_thoat if isinstance(ma_thoat, int) else None,
+            "dau_ra": dau_ra if isinstance(dau_ra, str) else str(dau_ra),
+        })
+
+    def handle_agent_error(self, agent_name: str, arg: str) -> None:
+        """Nhận ERR|<mã>|<nội dung> (ma_yc=...) từ Agent; nếu thuộc một RUN thì hoàn tất Future."""
+        code, _, message = arg.partition("|")
+        m = _ERR_YC_RE.search(message)
+        if not m:
+            logging.warning("Agent %s báo lỗi: ERR|%s", agent_name, arg)
+            return
+        ma_yc = m.group(1)
+        message = message[:m.start()].rstrip()
+        if self.pending_owner.get(ma_yc) != agent_name:
+            logging.warning("Agent %s báo lỗi cho yêu cầu không phải của nó (ma_yc=%s)", agent_name, ma_yc)
+            return
+        self._resolve_run(ma_yc, {
+            "may": agent_name,
+            "ma_yc": ma_yc,
+            "trang_thai": f"ERR {code}",
+            "ma_thoat": None,
+            "dau_ra": f"ERR|{code}|{message}",
+        })
+
+    def fail_pending_runs(self, agent_name: str, reason: str) -> None:
+        """Máy ngắt kết nối: kết thúc ngay các RUN đang chờ máy đó thay vì chờ hết timeout."""
+        for ma_yc, owner in list(self.pending_owner.items()):
+            if owner == agent_name:
+                self._resolve_run(ma_yc, {
+                    "may": agent_name,
+                    "ma_yc": ma_yc,
+                    "trang_thai": "MẤT KẾT NỐI",
+                    "ma_thoat": None,
+                    "dau_ra": reason,
+                })
+
+    async def _run_on_one_agent(self, may: str, ma_lenh: str, timeout: float) -> dict:
+        """Gửi RUN tới một máy và chờ RESULT/ERR, tối đa `timeout + run_grace` giây."""
+        entry = self.agents.get(may)
+        writer = entry.get("writer") if entry else None
+        if not entry or entry.get("status") != "online" or writer is None or writer.is_closing():
+            result = {"may": may, "ma_yc": "", "trang_thai": "OFFLINE", "ma_thoat": None,
+                      "dau_ra": "Máy không trực tuyến"}
+            self.push_ui("CMD_RESULT", result)
+            return result
+
+        ma_yc = uuid.uuid4().hex[:12]  # duy nhất cho từng máy, từng lần chạy
+        fut = asyncio.get_running_loop().create_future()
+        self.pending_runs[ma_yc] = fut
+        self.pending_owner[ma_yc] = may
+        try:
+            payload = {"ma_lenh": ma_lenh, "ma_yc": ma_yc, "timeout": timeout}
+            try:
+                async with asyncio.timeout(timeout + self.run_grace):
+                    await self.send_safe(writer, encode_cmd("RUN", payload))
+                    result = await fut
+            except TimeoutError:
+                result = {"may": may, "ma_yc": ma_yc, "trang_thai": "ERR 7", "ma_thoat": None,
+                          "dau_ra": f"ERR|7|Quá {timeout:g}s không nhận được kết quả"}
+            except (ConnectionError, OSError) as exc:
+                result = {"may": may, "ma_yc": ma_yc, "trang_thai": "LỖI GỬI", "ma_thoat": None,
+                          "dau_ra": f"Không gửi được RUN: {exc}"}
+        finally:
+            self.pending_runs.pop(ma_yc, None)
+            self.pending_owner.pop(ma_yc, None)
+        self.push_ui("CMD_RESULT", result)
+        return result
+
+    async def run_command_on_agents(self, targets, ma_lenh: str, timeout: float = RUN_DEFAULT_TIMEOUT) -> dict[str, dict]:
+        """
+        Chạy mã lệnh `ma_lenh` song song trên các máy `targets` (danh sách tên máy;
+        None hoặc rỗng = tất cả máy đang online) và gom kết quả.
+
+        Mỗi máy có ma_yc riêng + Future riêng, bọc trong asyncio.timeout, và được chạy
+        bằng asyncio.gather(..., return_exceptions=True) nên máy treo/chậm/lỗi không
+        chặn các máy khác. Trả về {tên máy: {"trang_thai", "ma_thoat", "dau_ra", ...}}.
+        Mỗi kết quả cũng được đẩy ngay vào ui_queue dưới dạng sự kiện "CMD_RESULT".
+        """
+        if not isinstance(ma_lenh, str) or not ma_lenh.strip():
+            raise ValueError("ma_lenh không hợp lệ")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not (0 < timeout <= RUN_MAX_TIMEOUT):
+            raise ValueError(f"timeout phải trong khoảng (0, {RUN_MAX_TIMEOUT:g}] giây")
+
+        if not targets:
+            names = [n for n, e in self.agents.items() if e.get("status") == "online"]
+        else:
+            names = list(dict.fromkeys(targets))  # bỏ trùng, giữ thứ tự
+
+        self.push_ui("CMD_START", {"ma_lenh": ma_lenh, "so_may": len(names), "may": names})
+        outcomes = await asyncio.gather(
+            *(self._run_on_one_agent(n, ma_lenh, float(timeout)) for n in names),
+            return_exceptions=True,
+        )
+        results: dict[str, dict] = {}
+        for name, out in zip(names, outcomes):
+            if isinstance(out, BaseException):
+                out = {"may": name, "ma_yc": "", "trang_thai": "LỖI", "ma_thoat": None,
+                       "dau_ra": f"Lỗi nội bộ: {out!r}"}
+                self.push_ui("CMD_RESULT", out)
+            results[name] = out
+        self.push_ui("CMD_DONE", {"ma_lenh": ma_lenh, "so_may": len(names)})
+        return results
 
     async def reap_heartbeat_loop(self):
         """Quét mỗi 2 giây: đánh dấu Xám (offline) nếu quá 15 giây không có STATUS."""
@@ -267,9 +419,31 @@ class ManagerCore:
                     logging.warning("Tác tử %s mất nhịp tim (>%.0fs)", name, HEARTBEAT_TIMEOUT)
 
 
-async def run_server_async(host: str, port: int, udp_port: int, ui_queue: queue.Queue, stop_event: threading.Event):
+class ManagerBridge:
+    """
+    Cầu nối cho giao diện tkinter (luồng chính) gọi vào ManagerCore (luồng asyncio).
+    run_server_async gán `core` và `loop` khi server khởi động.
+    """
+
+    def __init__(self):
+        self.core: ManagerCore | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+
+    def run_command(self, targets, ma_lenh: str, timeout: float = RUN_DEFAULT_TIMEOUT):
+        """Không chặn: trả về concurrent.futures.Future; kết quả từng máy về qua ui_queue."""
+        if self.core is None or self.loop is None:
+            raise RuntimeError("Server chưa sẵn sàng")
+        return asyncio.run_coroutine_threadsafe(
+            self.core.run_command_on_agents(targets, ma_lenh, timeout), self.loop
+        )
+
+
+async def run_server_async(host: str, port: int, udp_port: int, ui_queue: queue.Queue,
+                           stop_event: threading.Event, bridge: "ManagerBridge | None" = None):
     core = ManagerCore(ui_queue=ui_queue)
     loop = asyncio.get_running_loop()
+    if bridge is not None:
+        bridge.core, bridge.loop = core, loop
 
     # Đọc tên phòng từ config_room.json (nếu có)
     room_name = "PhongMay_A101"
@@ -316,10 +490,11 @@ def main():
 
     ui_queue: queue.Queue = queue.Queue()
     stop_event = threading.Event()
+    bridge = ManagerBridge()
 
     if args.nogui:
         try:
-            asyncio.run(run_server_async(args.host, args.port, args.udp_port, ui_queue, stop_event))
+            asyncio.run(run_server_async(args.host, args.port, args.udp_port, ui_queue, stop_event, bridge))
         except KeyboardInterrupt:
             stop_event.set()
             logging.info("Nhận Ctrl+C, đang dừng server...")
@@ -329,13 +504,13 @@ def main():
     from manager_ui import start_manager_ui
 
     net_thread = threading.Thread(
-        target=lambda: asyncio.run(run_server_async(args.host, args.port, args.udp_port, ui_queue, stop_event)),
+        target=lambda: asyncio.run(run_server_async(args.host, args.port, args.udp_port, ui_queue, stop_event, bridge)),
         name="AsyncioServerThread",
         daemon=True,
     )
     net_thread.start()
     try:
-        start_manager_ui(ui_queue=ui_queue, stop_event=stop_event)
+        start_manager_ui(ui_queue=ui_queue, stop_event=stop_event, bridge=bridge)
     except KeyboardInterrupt:
         stop_event.set()
 
