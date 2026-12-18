@@ -319,6 +319,7 @@ class ManagerCore:
                 "writer": writer,
                 "last_seen": time.monotonic(),
                 "status": "online",
+                "focus_locked": False,
             }
             self.writers[writer] = name
             await self.send_safe(writer, encode_line(f"OK|Chào {name}"))
@@ -386,6 +387,30 @@ class ManagerCore:
         await self.send_safe(writer, encode_line("ERR|4|Lệnh không hợp lệ"))
         return agent_name
 
+    async def set_focus_lock(self, targets, locked: bool, message: str = "VUI LÒNG TẬP TRUNG LÊN BẢNG") -> dict:
+        """(Mở rộng) Bật/tắt chế độ Tập trung lên bảng trên các máy online."""
+        if targets == "all":
+            target_names = [m for m, e in self.agents.items() if e.get("status") == "online"]
+        else:
+            target_names = list(targets or [])
+
+        cmd = "FOCUS_LOCK" if locked else "FOCUS_UNLOCK"
+        payload = {"noi_dung": message} if locked else {}
+        raw = encode_cmd(cmd, payload)
+
+        sent = []
+        for may in target_names:
+            entry = self.agents.get(may)
+            w = entry.get("writer") if entry else None
+            if entry and entry.get("status") == "online" and w and not w.is_closing():
+                try:
+                    await self.send_safe(w, raw)
+                    entry["focus_locked"] = locked
+                    sent.append(may)
+                except OSError:
+                    pass
+        return {"ok": True, "locked": locked, "sent": sent}
+
     async def cleanup_connection(self, peer: tuple, writer: asyncio.StreamWriter, agent_name: str | None):
         self.writers.pop(writer, None)
         self.write_locks.pop(writer, None)
@@ -398,9 +423,16 @@ class ManagerCore:
         if agent_name and agent_name in self.agents:
             if self.agents[agent_name].get("writer") is writer:
                 self.fail_pending_runs(agent_name, "Máy ngắt kết nối khi đang chạy lệnh")
+                was_locked = self.agents[agent_name].get("focus_locked", False)
                 self.agents[agent_name]["status"] = "offline"
                 self.agents[agent_name]["writer"] = None
+                self.agents[agent_name]["focus_locked"] = False
                 self.push_ui("AGENT_UPDATE", {"may": agent_name, "status": "offline"})
+                if was_locked:
+                    self.push_ui("FOCUS_ALERT", {
+                        "may": agent_name,
+                        "msg": f"CẢNH BÁO: Máy {agent_name} vừa tắt tác tử trong lúc đang khóa tập trung!",
+                    })
                 logging.info("Tác tử %s đã ngắt kết nối", agent_name)
         if not writer.is_closing():
             writer.close()
@@ -548,8 +580,15 @@ class ManagerCore:
             now = time.monotonic()
             for name, entry in self.agents.items():
                 if entry["status"] == "online" and (now - entry["last_seen"] > HEARTBEAT_TIMEOUT):
+                    was_locked = entry.get("focus_locked", False)
                     entry["status"] = "offline"
+                    entry["focus_locked"] = False
                     self.push_ui("AGENT_UPDATE", {"may": name, "status": "offline"})
+                    if was_locked:
+                        self.push_ui("FOCUS_ALERT", {
+                            "may": name,
+                            "msg": f"CẢNH BÁO: Máy {name} mất liên lạc trong lúc đang khóa tập trung!",
+                        })
                     logging.warning("Tác tử %s mất nhịp tim (>%.0fs)", name, HEARTBEAT_TIMEOUT)
 
 

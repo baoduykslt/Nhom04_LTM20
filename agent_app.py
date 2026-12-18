@@ -12,6 +12,8 @@
 
 import argparse
 import getpass
+import hashlib
+import hmac
 import logging
 import os
 import platform
@@ -155,11 +157,30 @@ def close_connection():
     CONN["sock"] = None
 
 
-def run_agent_gui(agent_name: str):
+def hash_exit_password(password: str, salt: bytes | None = None) -> tuple[bytes, bytes]:
+    """Băm mật khẩu thoát Agent bằng PBKDF2-HMAC-SHA256 có muối (Mục 3 - Bảo mật cơ bản)."""
+    if salt is None:
+        salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 100_000)
+    return salt, digest
+
+
+def verify_exit_password(attempt: str, salt: bytes, expected_hash: bytes) -> bool:
+    """Kiểm tra mật khẩu nhập vào với mã băm đã lưu."""
+    if not isinstance(attempt, str):
+        return False
+    digest = hashlib.pbkdf2_hmac("sha256", attempt.encode("utf-8"), salt, 100_000)
+    return hmac.compare_digest(digest, expected_hash)
+
+
+def run_agent_gui(agent_name: str, exit_pass: str = "nhom04"):
     """(Vi) Cửa sổ tkinter của Tác tử: hiện NOTICE, có ô nhập + nút Trả lời (REPLY).
     Chạy ở luồng chính; luồng mạng đẩy sự kiện vào UI_EVENTS, giao diện lấy ra bằng root.after()."""
     import tkinter as tk
-    from tkinter import messagebox, ttk
+    from tkinter import messagebox, simpledialog, ttk
+
+    exit_salt, exit_hash = hash_exit_password(exit_pass)
+    focus_win_ref = {"win": None}
 
     root = tk.Tk()
     root.title(f"Tác tử {agent_name} - Nhóm 04")
@@ -212,38 +233,86 @@ def run_agent_gui(agent_name: str):
 
     def popup(notice: dict):
         win = tk.Toplevel(root)
-        win.title("THÔNG BÁO" if notice["loai"] == "notice" else "TIN NHẮN")
-        win.geometry("420x220")
+        win.title("THÔNG BÁO TỪ GIẢNG VIÊN")
+        win.geometry("440x210")
         win.attributes("-topmost", True)
-        ttk.Label(win, text=f"Từ {notice['tu']}:", font=("Arial", 11, "bold")).pack(anchor="w", padx=12, pady=(12, 2))
-        ttk.Label(win, text=notice["noi_dung"], wraplength=390, font=("Arial", 12)).pack(anchor="w", padx=12, pady=4)
-        ent = ttk.Entry(win)
-        ent.pack(fill="x", padx=12, pady=(16, 4))
-        ent.focus_set()
-
-        def reply_and_close():
-            if do_reply(ent):
-                win.destroy()
-
-        ent.bind("<Return>", lambda _e: reply_and_close())
-        row = ttk.Frame(win)
-        row.pack(pady=6)
-        ttk.Button(row, text="Trả lời (REPLY)", command=reply_and_close).pack(side="left", padx=4)
-        ttk.Button(row, text="Đã đọc", command=win.destroy).pack(side="left", padx=4)
+        banner = tk.Label(
+            win,
+            text=f"THÔNG BÁO TỪ {notice['tu'].upper()}",
+            bg="#FFF3CD",
+            fg="#856404",
+            font=("Arial", 10, "bold"),
+            pady=6,
+        )
+        banner.pack(fill="x")
+        ttk.Label(
+            win,
+            text=notice["noi_dung"],
+            wraplength=410,
+            font=("Arial", 12, "bold"),
+        ).pack(anchor="w", padx=14, pady=(14, 10))
+        ttk.Button(win, text="Đã đọc", command=win.destroy).pack(pady=(6, 12))
         win.bell()
+
+    def show_focus_lock(msg: str):
+        if focus_win_ref["win"] is not None:
+            return
+        fwin = tk.Toplevel(root)
+        fwin.title("Tập trung lên bảng")
+        fwin.configure(bg="#1B365D")
+        fwin.attributes("-fullscreen", True)
+        fwin.attributes("-topmost", True)
+        fwin.protocol("WM_DELETE_WINDOW", lambda: None)
+        fwin.bind("<Alt-F4>", lambda _e: "break")
+        fwin.bind("<Escape>", lambda _e: "break")
+        tk.Label(
+            fwin,
+            text=msg or "VUI LÒNG TẬP TRUNG LÊN BẢNG",
+            bg="#1B365D",
+            fg="#FFFFFF",
+            font=("Arial", 28, "bold"),
+            wraplength=900,
+        ).pack(expand=True)
+        tk.Label(
+            fwin,
+            text="(Màn hình sẽ tự mở khóa khi giảng viên kết thúc chế độ tập trung)",
+            bg="#1B365D",
+            fg="#CBD5E1",
+            font=("Arial", 12),
+        ).pack(pady=(0, 40))
+        focus_win_ref["win"] = fwin
+
+    def close_focus_lock():
+        fwin = focus_win_ref["win"]
+        if fwin is not None:
+            try:
+                fwin.destroy()
+            except Exception:
+                pass
+            focus_win_ref["win"] = None
 
     def poll():
         try:
             while True:
                 kind, data = UI_EVENTS.get_nowait()
                 if kind == "NOTICE":
-                    label = "Thông báo" if data["loai"] == "notice" else "Chat"
-                    add(f"{label} từ {data['tu']}: {data['noi_dung']}", "in")
-                    popup(data)
+                    if data["loai"] == "notice":
+                        add(f"[THÔNG BÁO] {data['tu']}: {data['noi_dung']}", "sys")
+                        popup(data)
+                    else:
+                        add(f"{data['tu']}: {data['noi_dung']}", "in")
+                        root.bell()
+                elif kind == "FOCUS_LOCK":
+                    add("*** Giảng viên đã bật chế độ Tập trung lên bảng.", "sys")
+                    show_focus_lock(data)
+                elif kind == "FOCUS_UNLOCK":
+                    add("*** Giảng viên đã mở khóa màn hình.", "sys")
+                    close_focus_lock()
                 elif kind == "CONN_STATE":
                     if data.get("connected"):
                         status_lbl.configure(text=data.get("text", "Đã kết nối"), bg="#D4EDDA", fg="#155724")
                     else:
+                        close_focus_lock()
                         status_lbl.configure(text=data.get("text", "Mất kết nối"), bg="#F8D7DA", fg="#721C24")
                 elif kind == "SYS":
                     add(f"*** {data}", "sys")
@@ -252,6 +321,19 @@ def run_agent_gui(agent_name: str):
         root.after(100, poll)
 
     def on_close():
+        if exit_pass:
+            pwd = simpledialog.askstring(
+                "Xác nhận thoát Tác tử",
+                "Nhập mật khẩu quản trị để thoát Tác tử:",
+                show="*",
+                parent=root,
+            )
+            if pwd is None:
+                return
+            if not verify_exit_password(pwd, exit_salt, exit_hash):
+                messagebox.showerror("Sai mật khẩu", "Mật khẩu không đúng, không thể thoát tác tử!", parent=root)
+                return
+        close_focus_lock()
         STOP_EVENT.set()
         close_connection()
         root.destroy()
@@ -290,6 +372,19 @@ def handle_server_command(line: str, sock: socket.socket, send_lock: threading.L
         return
     if cmd == "FILE":
         handle_file(arg, sock, buf, send_lock)
+        return
+    if cmd == "FOCUS_LOCK":
+        msg = "VUI LÒNG TẬP TRUNG LÊN BẢNG"
+        try:
+            msg = parse_json_arg(arg).get("noi_dung", msg)
+        except Exception:
+            pass
+        if not HEADLESS:
+            UI_EVENTS.put(("FOCUS_LOCK", msg))
+        return
+    if cmd == "FOCUS_UNLOCK":
+        if not HEADLESS:
+            UI_EVENTS.put(("FOCUS_UNLOCK", ""))
         return
     logging.debug("Thông điệp chưa xử lý: %s", line)
 
@@ -440,6 +535,7 @@ def main():
     parser.add_argument("--find", action="store_true", help="Tìm server bằng UDP broadcast")
     parser.add_argument("--headless", action="store_true", help="Chạy nền không bật GUI")
     parser.add_argument("--selftest", action="store_true", help="Chạy tự kiểm tra mạng rồi thoát")
+    parser.add_argument("--exit-pass", default="nhom04", help="Mật khẩu quản trị để thoát cửa sổ Agent")
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -457,7 +553,7 @@ def main():
         else:
             # Mạng chạy ở luồng phụ, tkinter ở luồng chính
             threading.Thread(target=run_agent_loop, args=(args,), name="AgentNet", daemon=True).start()
-            run_agent_gui(args.name)
+            run_agent_gui(args.name, exit_pass=args.exit_pass)
     except KeyboardInterrupt:
         STOP_EVENT.set()
         close_connection()

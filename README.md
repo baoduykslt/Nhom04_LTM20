@@ -49,6 +49,8 @@ python exp_200_agents.py
 ## 2. Cấu hình & Tài khoản/Dữ liệu thử
 - **`config_room.json`**: Khai báo sơ đồ phòng mẫu `PhongMay_A101` (`4 × 5`, các máy `M01` – `M20`). Các máy có tên khác (vd: `M21`) vẫn kết nối được và hiển thị ở mục *"Máy chưa có trong cấu hình"*.
 - **`whitelist.json`**: Danh sách trắng các mã lệnh cho phép tác tử thực thi từ xa (`py_ver`, `ping_server`, `whoami`, `hostname`, `sleep_test`...).
+- **Mật khẩu thoát cửa sổ Tác tử (Bảo mật & Mở rộng):** Mặc định là `nhom04` (có thể đổi bằng tham số `--exit-pass`, băm bằng `hashlib.pbkdf2_hmac` với muối ngẫu nhiên).
+- **Chế độ "Tập trung lên bảng" (Mở rộng):** Bật/tắt từ Tab *Sơ đồ phòng máy*; nếu Tác tử bị tắt ngang trong lúc đang khóa, Máy quản lý sẽ bật cảnh báo tức thì.
 - **Cơ chế chat BT7 (`LOGIN/MSG/WHO`)**: Tương thích trực tiếp với mọi tên hợp lệ (≤ 20 ký tự, không chứa `|` hoặc ký tự điều khiển).
 
 ---

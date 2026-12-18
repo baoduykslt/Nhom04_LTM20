@@ -1,6 +1,7 @@
 # manager_ui.py
 # Nhom 04 - Lap trinh mang - HK1 2026-2027
 
+import asyncio
 import csv
 import json
 import os
@@ -67,6 +68,29 @@ def start_manager_ui(
         text="Xuất danh sách CSV"
     )
     export_button.pack(side="right", padx=10)
+
+    def toggle_focus(locked: bool):
+        if bridge is None or "core" not in bridge or "loop" not in bridge:
+            messagebox.showerror("Lỗi", "Server chưa sẵn sàng.")
+            return
+        asyncio.run_coroutine_threadsafe(
+            bridge["core"].set_focus_lock("all", locked),
+            bridge["loop"],
+        )
+        msg = "Đã bật chế độ Tập trung lên bảng cho các máy online." if locked else "Đã tắt chế độ Tập trung lên bảng."
+        append_log(f"[HỆ THỐNG] {msg}", "sys")
+
+    ttk.Button(
+        stats_frame,
+        text="Mở khóa tập trung",
+        command=lambda: toggle_focus(False),
+    ).pack(side="right", padx=4)
+
+    ttk.Button(
+        stats_frame,
+        text="Khóa tập trung",
+        command=lambda: toggle_focus(True),
+    ).pack(side="right", padx=4)
 
     # ==================================================
     # DOC CAU HINH PHONG MAY
@@ -1069,6 +1093,11 @@ def start_manager_ui(
                             + ", ".join(payload["failed"]),
                             "sys"
                         )
+
+                elif ev_type == "FOCUS_ALERT":
+                    alert_msg = payload.get("msg", "Có máy vừa ngắt kết nối lúc đang khóa!")
+                    append_log(f"[CẢNH BÁO] {alert_msg}", "sys")
+                    messagebox.showwarning("Cảnh báo phòng máy", alert_msg)
 
         except queue.Empty:
             pass
