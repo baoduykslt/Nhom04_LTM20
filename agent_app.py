@@ -162,18 +162,29 @@ def run_agent_gui(agent_name: str):
     from tkinter import messagebox, ttk
 
     root = tk.Tk()
-    root.title(f"Tac tu {agent_name} - Nhom 04")
+    root.title(f"Tác tử {agent_name} - Nhóm 04")
     root.geometry("480x360")
 
     ttk.Label(
         root,
-        text=f"May {agent_name} - tin nhan tu giang vien",
+        text=f"Máy {agent_name} - Tin nhắn từ giảng viên",
         font=("Arial", 11, "bold"),
     ).pack(pady=(8, 2))
+
+    status_lbl = tk.Label(
+        root,
+        text="Đang kết nối tới máy quản lý...",
+        bg="#FFF3CD",
+        fg="#856404",
+        font=("Arial", 9, "bold"),
+        pady=4,
+    )
+    status_lbl.pack(fill="x", padx=8, pady=(0, 4))
 
     log = tk.Text(root, state="disabled", height=12, wrap="word", font=("Arial", 10))
     log.tag_configure("in", foreground="#0b5394")
     log.tag_configure("out", foreground="#38761d")
+    log.tag_configure("sys", foreground="#b45309")
     log.pack(fill="both", expand=True, padx=8, pady=4)
 
     def add(text: str, tag: str):
@@ -186,9 +197,9 @@ def run_agent_gui(agent_name: str):
         text = entry.get().strip()
         err = send_reply(text)
         if err:
-            messagebox.showwarning("Khong gui duoc", err)
+            messagebox.showwarning("Không gửi được", err)
             return False
-        add(f"Ban: {text}", "out")
+        add(f"Bạn: {text}", "out")
         entry.delete(0, "end")
         return True
 
@@ -197,14 +208,14 @@ def run_agent_gui(agent_name: str):
     entry = ttk.Entry(bar)
     entry.pack(side="left", fill="x", expand=True)
     entry.bind("<Return>", lambda _e: do_reply(entry))
-    ttk.Button(bar, text="Tra loi (REPLY)", command=lambda: do_reply(entry)).pack(side="left", padx=(6, 0))
+    ttk.Button(bar, text="Trả lời (REPLY)", command=lambda: do_reply(entry)).pack(side="left", padx=(6, 0))
 
     def popup(notice: dict):
         win = tk.Toplevel(root)
-        win.title("THONG BAO" if notice["loai"] == "notice" else "TIN NHAN")
+        win.title("THÔNG BÁO" if notice["loai"] == "notice" else "TIN NHẮN")
         win.geometry("420x220")
         win.attributes("-topmost", True)
-        ttk.Label(win, text=f"Tu {notice['tu']}:", font=("Arial", 11, "bold")).pack(anchor="w", padx=12, pady=(12, 2))
+        ttk.Label(win, text=f"Từ {notice['tu']}:", font=("Arial", 11, "bold")).pack(anchor="w", padx=12, pady=(12, 2))
         ttk.Label(win, text=notice["noi_dung"], wraplength=390, font=("Arial", 12)).pack(anchor="w", padx=12, pady=4)
         ent = ttk.Entry(win)
         ent.pack(fill="x", padx=12, pady=(16, 4))
@@ -217,8 +228,8 @@ def run_agent_gui(agent_name: str):
         ent.bind("<Return>", lambda _e: reply_and_close())
         row = ttk.Frame(win)
         row.pack(pady=6)
-        ttk.Button(row, text="Tra loi (REPLY)", command=reply_and_close).pack(side="left", padx=4)
-        ttk.Button(row, text="Da doc", command=win.destroy).pack(side="left", padx=4)
+        ttk.Button(row, text="Trả lời (REPLY)", command=reply_and_close).pack(side="left", padx=4)
+        ttk.Button(row, text="Đã đọc", command=win.destroy).pack(side="left", padx=4)
         win.bell()
 
     def poll():
@@ -226,9 +237,16 @@ def run_agent_gui(agent_name: str):
             while True:
                 kind, data = UI_EVENTS.get_nowait()
                 if kind == "NOTICE":
-                    label = "Thong bao" if data["loai"] == "notice" else "Chat"
-                    add(f"{label} tu {data['tu']}: {data['noi_dung']}", "in")
+                    label = "Thông báo" if data["loai"] == "notice" else "Chat"
+                    add(f"{label} từ {data['tu']}: {data['noi_dung']}", "in")
                     popup(data)
+                elif kind == "CONN_STATE":
+                    if data.get("connected"):
+                        status_lbl.configure(text=data.get("text", "Đã kết nối"), bg="#D4EDDA", fg="#155724")
+                    else:
+                        status_lbl.configure(text=data.get("text", "Mất kết nối"), bg="#F8D7DA", fg="#721C24")
+                elif kind == "SYS":
+                    add(f"*** {data}", "sys")
         except queue.Empty:
             pass
         root.after(100, poll)
@@ -251,6 +269,11 @@ def handle_server_command(line: str, sock: socket.socket, send_lock: threading.L
         return
     if cmd == "ERR":
         logging.warning("Server báo lỗi: %s", line)
+        return
+    if cmd == "SYS":
+        logging.info("[SYS] %s", arg)
+        if not HEADLESS:
+            UI_EVENTS.put(("SYS", arg))
         return
     if cmd == "NOTICE":
         notice = parse_notice(arg)
@@ -297,6 +320,8 @@ def run_agent_loop(args):
             CONN["sock"], CONN["lock"] = sock, send_lock
             with send_lock:
                 sock.sendall(encode_cmd("HELLO", collect_hello_info(args.name)))
+            if not HEADLESS:
+                UI_EVENTS.put(("CONN_STATE", {"connected": True, "text": f"Đã kết nối tới máy quản lý ({host}:{port})"}))
 
             conn_closed = threading.Event()
 
@@ -337,6 +362,8 @@ def run_agent_loop(args):
             stop_event.set()
             break
         finally:
+            CONN["sock"] = None
+            CONN["lock"] = None
             if sock:
                 try:
                     sock.close()
@@ -344,6 +371,8 @@ def run_agent_loop(args):
                     pass
 
         if not stop_event.is_set():
+            if not HEADLESS:
+                UI_EVENTS.put(("CONN_STATE", {"connected": False, "text": f"Đã đóng kết nối - thử kết nối lại sau {backoff}s..."}))
             time.sleep(backoff)
             backoff = min(backoff * 2, 30)
 

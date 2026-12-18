@@ -22,7 +22,7 @@ def start_manager_ui(
     send_cb=None
 ):
     root = tk.Tk()
-    root.title("LTM20 - Quan ly phong may (Nhom 04)")
+    root.title("LTM20 - Quản lý phòng máy (Nhóm 04)")
     root.geometry("1050x720")
     root.minsize(850, 600)
 
@@ -34,7 +34,7 @@ def start_manager_ui(
     # ==================================================
 
     tab_room = ttk.Frame(notebook)
-    notebook.add(tab_room, text="So do phong may")
+    notebook.add(tab_room, text="Sơ đồ phòng máy")
 
     # Luu nut va du lieu cac may
     machine_buttons: dict[str, tk.Button] = {}
@@ -49,14 +49,14 @@ def start_manager_ui(
 
     online_label = ttk.Label(
         stats_frame,
-        text="May online: 0",
+        text="Máy online: 0",
         font=("Arial", 12, "bold")
     )
     online_label.pack(side="left", padx=10)
 
     total_label = ttk.Label(
         stats_frame,
-        text="Tong so may: 0",
+        text="Tổng số máy: 0",
         font=("Arial", 12, "bold")
     )
     total_label.pack(side="left", padx=10)
@@ -64,7 +64,7 @@ def start_manager_ui(
     # Nut xuat CSV
     export_button = ttk.Button(
         stats_frame,
-        text="Xuat danh sach CSV"
+        text="Xuất danh sách CSV"
     )
     export_button.pack(side="right", padx=10)
 
@@ -211,11 +211,11 @@ def start_manager_ui(
         total_count = len(all_machines)
 
         online_label.configure(
-            text=f"May online: {online_count}"
+            text=f"Máy online: {online_count}"
         )
 
         total_label.configure(
-            text=f"Tong so may: {total_count}"
+            text=f"Tổng số máy: {total_count}"
         )
 
     # ==================================================
@@ -474,7 +474,7 @@ def start_manager_ui(
 
     notebook.add(
         tab_chat,
-        text="Thong bao & Chat"
+        text="Thông báo & Chat"
     )
 
     # ---- Cot trai: chon may nhan ----
@@ -662,7 +662,7 @@ def start_manager_ui(
 
     notebook.add(
         tab_cmd,
-        text="Chay lenh tu xa"
+        text="Chạy lệnh từ xa"
     )
 
     # ---- Hung: chay lenh tu xa (RUN / RESULT) ----
@@ -828,7 +828,7 @@ def start_manager_ui(
 
     notebook.add(
         tab_file,
-        text="Gui tep"
+        text="Gửi tệp"
     )
 
     file_tab = FileTab(
@@ -955,10 +955,10 @@ def start_manager_ui(
 
                         if st == "online":
                             color = "#90EE90"
-                            label = "Dang chay"
+                            label = "Đang chạy"
                         else:
                             color = "#D3D3D3"
-                            label = "Mat lien lac"
+                            label = "Mất liên lạc"
 
                         machine_buttons[may].configure(
                             bg=color,
